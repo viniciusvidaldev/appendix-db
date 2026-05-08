@@ -52,14 +52,14 @@ impl Appendix {
 
     fn write_entry(&mut self, encoded: &[u8]) -> Result<u64, AppendixError> {
         let file = self.file.get_mut();
-        let offset = file.stream_position()?;
+        let offset = file.seek(SeekFrom::End(0))?;
         file.write_all(encoded)?;
         file.sync_all()?;
         Ok(offset)
     }
 
     pub fn set(&mut self, key: &str, value: Vec<u8>) -> Result<(), AppendixError> {
-        let record = LogRecord::from_parts(log_record::EntryType::Set, key.to_string(), value)?;
+        let record = LogRecord::new_set(key.to_string(), value)?;
         let encoded = record.as_bytes();
         let offset = self.write_entry(&encoded)?;
         let key_len = record.key.len();
@@ -73,6 +73,7 @@ impl Appendix {
         );
         Ok(())
     }
+
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let index_entry = self.index.get(key)?;
         let offset_sum = index_entry.offset + HEADER_SIZE as u64 + index_entry.key_len as u64;
@@ -85,5 +86,17 @@ impl Appendix {
         let mut buf = vec![0u8; index_entry.value_len];
         file.read_exact(&mut buf).ok()?;
         Some(buf)
+    }
+
+    // deleting a non-existent key is a no-op, not an error
+    pub fn delete(&mut self, key: &str) -> Result<(), AppendixError> {
+        if self.index.contains_key(key) {
+            let record = LogRecord::new_delete(key.to_string())?;
+            let encoded = record.as_bytes();
+            self.write_entry(&encoded)?;
+            self.index.remove(key);
+        }
+
+        Ok(())
     }
 }

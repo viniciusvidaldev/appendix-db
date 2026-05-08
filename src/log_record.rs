@@ -30,21 +30,31 @@ pub(crate) struct LogRecord {
 }
 
 impl LogRecord {
-    pub(crate) fn from_parts(
-        entry_type: EntryType,
-        key: String,
-        value: Vec<u8>,
-    ) -> Result<Self, AppendixError> {
+    fn validate_key(key: &str) -> Result<(), AppendixError> {
         if key.len() > u16::MAX as usize {
             return Err(AppendixError::KeyTooLarge);
         }
+        Ok(())
+    }
+
+    pub(crate) fn new_set(key: String, value: Vec<u8>) -> Result<Self, AppendixError> {
+        Self::validate_key(&key)?;
         if value.len() > u32::MAX as usize {
             return Err(AppendixError::ValueTooLarge);
         }
         Ok(Self {
-            entry_type,
+            entry_type: EntryType::Set,
             key,
             value,
+        })
+    }
+
+    pub(crate) fn new_delete(key: String) -> Result<Self, AppendixError> {
+        Self::validate_key(&key)?;
+        Ok(Self {
+            entry_type: EntryType::Delete,
+            key,
+            value: vec![],
         })
     }
 
