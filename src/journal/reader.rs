@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{ErrorKind, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -17,24 +17,31 @@ pub(crate) struct RecordMeta {
     pub(crate) value_offset: u64,
 }
 
-pub(super) struct JournalReader {
-    pub(super) file: File,
+pub(crate) struct JournalReader {
+    file: File,
 }
 
 impl JournalReader {
-    pub(super) fn open(path: &Path) -> Result<Self, AppendixError> {
+    pub(crate) fn open(path: &Path) -> Result<Self, AppendixError> {
         let file = File::open(path)?;
         Ok(Self { file })
     }
 
-    pub(super) fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, AppendixError> {
+    pub(crate) fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, AppendixError> {
         self.file.seek(SeekFrom::Start(offset))?;
         let mut value = vec![0u8; len];
         self.file.read_exact(&mut value)?;
         Ok(value)
     }
 
-    pub(super) fn read_record(&mut self) -> Result<RecordMeta, AppendixError> {
+    pub(crate) fn iter(&mut self) -> RecordIter<'_> {
+        self.file
+            .rewind()
+            .expect("failed to rewind journal reader");
+        RecordIter { reader: self }
+    }
+
+    fn read_record(&mut self) -> Result<RecordMeta, AppendixError> {
         let reader = &mut self.file;
         let checksum = reader.read_u32::<LittleEndian>()?;
         let entry_type_byte = reader.read_u8()?;
@@ -63,5 +70,21 @@ impl JournalReader {
             value_len: value.len(),
             value_offset,
         })
+    }
+}
+
+pub(crate) struct RecordIter<'a> {
+    reader: &'a mut JournalReader,
+}
+
+impl<'a> Iterator for RecordIter<'a> {
+    type Item = Result<RecordMeta, AppendixError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.reader.read_record() {
+            Ok(record) => Some(Ok(record)),
+            Err(AppendixError::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => None,
+            Err(e) => Some(Err(e)),
+        }
     }
 }

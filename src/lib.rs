@@ -1,13 +1,15 @@
 mod journal;
 mod layout;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 
 use thiserror::Error;
 
-use crate::journal::Journal;
+use crate::journal::reader::JournalReader;
+use crate::journal::writer::JournalWriter;
 use crate::layout::EntryType;
 
 #[derive(Debug, Error)]
@@ -30,15 +32,17 @@ struct IndexEntry {
 }
 
 pub struct Appendix {
-    journal: Journal,
+    writer: JournalWriter,
+    reader: RefCell<JournalReader>,
     index: HashMap<Vec<u8>, IndexEntry>,
 }
 
 impl Appendix {
     pub fn open() -> Result<Self, AppendixError> {
-        let journal = Journal::open(Path::new("data.db"))?;
+        let path = Path::new("data.db");
         let mut db = Self {
-            journal,
+            writer: JournalWriter::open(path)?,
+            reader: RefCell::new(JournalReader::open(path)?),
             index: HashMap::new(),
         };
         db.rebuild_index()?;
@@ -46,7 +50,8 @@ impl Appendix {
     }
 
     fn rebuild_index(&mut self) -> Result<(), AppendixError> {
-        for record in self.journal.iter() {
+        let mut reader = self.reader.borrow_mut();
+        for record in reader.iter() {
             let record = record?;
             match record.entry_type {
                 EntryType::Set => {
@@ -69,11 +74,14 @@ impl Appendix {
 
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let entry = self.index.get(key.as_bytes())?;
-        self.journal.read_at(entry.offset, entry.value_len).ok()
+        self.reader
+            .borrow_mut()
+            .read_at(entry.offset, entry.value_len)
+            .ok()
     }
 
     pub fn set(&mut self, key: &str, value: &[u8]) -> Result<(), AppendixError> {
-        let value_offset = self.journal.append(EntryType::Set, key.as_bytes(), value)?;
+        let value_offset = self.writer.append(EntryType::Set, key.as_bytes(), value)?;
         self.index.insert(
             key.as_bytes().to_vec(),
             IndexEntry {
@@ -88,7 +96,7 @@ impl Appendix {
         if !self.index.contains_key(key.as_bytes()) {
             return Ok(());
         }
-        self.journal
+        self.writer
             .append(EntryType::Tombstone, key.as_bytes(), &[])?;
         self.index.remove(key.as_bytes());
         Ok(())
