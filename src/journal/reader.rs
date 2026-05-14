@@ -1,6 +1,7 @@
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek},
+    os::unix::fs::FileExt,
     path::Path,
 };
 
@@ -27,10 +28,9 @@ impl JournalReader {
         Ok(Self { inner: file })
     }
 
-    pub(crate) fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, AppendixError> {
-        self.inner.seek(SeekFrom::Start(offset))?;
+    pub(crate) fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, AppendixError> {
         let mut value = vec![0u8; len];
-        self.inner.read_exact(&mut value)?;
+        self.inner.read_exact_at(&mut value, offset)?;
         Ok(value)
     }
 

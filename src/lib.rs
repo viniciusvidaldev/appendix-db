@@ -2,7 +2,6 @@ mod journal;
 mod layout;
 mod replay;
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
@@ -35,7 +34,7 @@ pub(crate) struct IndexEntry {
 
 pub struct Appendix {
     writer: JournalWriter,
-    reader: RefCell<JournalReader>,
+    reader: JournalReader,
     index: HashMap<Vec<u8>, IndexEntry>,
 }
 
@@ -53,17 +52,14 @@ impl Appendix {
 
         Ok(Self {
             writer,
-            reader: RefCell::new(reader),
+            reader,
             index: replay.index,
         })
     }
 
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let entry = self.index.get(key.as_bytes())?;
-        self.reader
-            .borrow_mut()
-            .read_at(entry.offset, entry.value_len)
-            .ok()
+        self.reader.read_at(entry.offset, entry.value_len).ok()
     }
 
     pub fn set(&mut self, key: &str, value: &[u8]) -> Result<(), AppendixError> {
