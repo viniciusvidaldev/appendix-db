@@ -1,5 +1,6 @@
 mod journal;
 mod layout;
+mod replay;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -11,6 +12,7 @@ use thiserror::Error;
 use crate::journal::reader::JournalReader;
 use crate::journal::writer::JournalWriter;
 use crate::layout::EntryType;
+use crate::replay::Replay;
 
 #[derive(Debug, Error)]
 pub enum AppendixError {
@@ -26,9 +28,9 @@ pub enum AppendixError {
     ChecksumMismatch,
 }
 
-struct IndexEntry {
-    offset: u64,
-    value_len: usize,
+pub(crate) struct IndexEntry {
+    pub(crate) offset: u64,
+    pub(crate) value_len: usize,
 }
 
 pub struct Appendix {
@@ -39,37 +41,21 @@ pub struct Appendix {
 
 impl Appendix {
     pub fn open() -> Result<Self, AppendixError> {
-        let path = Path::new("data.db");
-        let mut db = Self {
-            writer: JournalWriter::open(path)?,
-            reader: RefCell::new(JournalReader::open(path)?),
-            index: HashMap::new(),
-        };
-        db.rebuild_index()?;
-        Ok(db)
-    }
+        // TODO: take the data directory as a parameter instead of hardcoding it.
+        std::fs::create_dir_all("data")?;
+        let path = Path::new("data/data.db");
 
-    fn rebuild_index(&mut self) -> Result<(), AppendixError> {
-        let mut reader = self.reader.borrow_mut();
-        for record in reader.iter() {
-            let record = record?;
-            match record.entry_type {
-                EntryType::Set => {
-                    self.index.insert(
-                        record.key,
-                        IndexEntry {
-                            offset: record.value_offset,
-                            value_len: record.value_len,
-                        },
-                    );
-                }
-                EntryType::Tombstone => {
-                    self.index.remove(&record.key);
-                }
-            }
-        }
+        let mut writer = JournalWriter::open(path)?;
+        let mut reader = JournalReader::open(path)?;
 
-        Ok(())
+        let replay = Replay::run(&mut reader)?;
+        writer.truncate(replay.last_good_end)?;
+
+        Ok(Self {
+            writer,
+            reader: RefCell::new(reader),
+            index: replay.index,
+        })
     }
 
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {

@@ -26,7 +26,7 @@ fn encode(entry_type: EntryType, key: &[u8], value: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) struct JournalWriter {
-    file: File,
+    inner: File,
     end_offset: u64, // save the end_offset to spare some syscalls to get offset
 }
 
@@ -34,7 +34,16 @@ impl JournalWriter {
     pub(crate) fn open(path: &Path) -> Result<Self, AppendixError> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         let end_offset = file.metadata()?.len();
-        Ok(Self { file, end_offset })
+        Ok(Self {
+            inner: file,
+            end_offset,
+        })
+    }
+
+    pub(crate) fn truncate(&mut self, len: u64) -> Result<(), AppendixError> {
+        self.inner.set_len(len)?;
+        self.end_offset = len;
+        Ok(())
     }
 
     pub(crate) fn append(
@@ -50,17 +59,10 @@ impl JournalWriter {
             return Err(AppendixError::ValueTooLarge(value.len()));
         }
         let buf = encode(entry_type, key, value);
-        self.file.write_all(&buf)?;
-        self.file.flush()?;
+        self.inner.write_all(&buf)?;
+        self.inner.sync_data()?;
         let value_offset = self.end_offset + HEADER_SIZE + key.len() as u64;
         self.end_offset = value_offset + value.len() as u64;
         Ok(value_offset)
-    }
-
-    pub(crate) fn truncate(&mut self, len: u64) -> Result<(), AppendixError> {
-        self.file.set_len(len)?;
-        self.file.sync_data()?;
-        self.end_offset = len;
-        Ok(())
     }
 }

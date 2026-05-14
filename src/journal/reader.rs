@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{ErrorKind, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -18,31 +18,32 @@ pub(crate) struct RecordMeta {
 }
 
 pub(crate) struct JournalReader {
-    file: File,
+    inner: File,
 }
 
 impl JournalReader {
     pub(crate) fn open(path: &Path) -> Result<Self, AppendixError> {
         let file = File::open(path)?;
-        Ok(Self { file })
+        Ok(Self { inner: file })
     }
 
     pub(crate) fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, AppendixError> {
-        self.file.seek(SeekFrom::Start(offset))?;
+        self.inner.seek(SeekFrom::Start(offset))?;
         let mut value = vec![0u8; len];
-        self.file.read_exact(&mut value)?;
+        self.inner.read_exact(&mut value)?;
         Ok(value)
     }
 
-    pub(crate) fn iter(&mut self) -> RecordIter<'_> {
-        self.file
-            .rewind()
-            .expect("failed to rewind journal reader");
-        RecordIter { reader: self }
+    pub(crate) fn iter(&mut self) -> Result<RecordIter<'_>, AppendixError> {
+        self.inner.rewind()?;
+        Ok(RecordIter {
+            reader: self,
+            fused: false,
+        })
     }
 
     fn read_record(&mut self) -> Result<RecordMeta, AppendixError> {
-        let reader = &mut self.file;
+        let reader = &mut self.inner;
         let checksum = reader.read_u32::<LittleEndian>()?;
         let entry_type_byte = reader.read_u8()?;
         let key_len = reader.read_u16::<LittleEndian>()?;
@@ -75,16 +76,22 @@ impl JournalReader {
 
 pub(crate) struct RecordIter<'a> {
     reader: &'a mut JournalReader,
+    // fuse the iterator after the first error (including EOF) so callers
+    // can't loop past a torn/corrupt tail by re-polling.
+    fused: bool,
 }
 
 impl<'a> Iterator for RecordIter<'a> {
     type Item = Result<RecordMeta, AppendixError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.reader.read_record() {
-            Ok(record) => Some(Ok(record)),
-            Err(AppendixError::Io(e)) if e.kind() == ErrorKind::UnexpectedEof => None,
-            Err(e) => Some(Err(e)),
+        if self.fused {
+            return None;
         }
+        let result = self.reader.read_record();
+        if result.is_err() {
+            self.fused = true;
+        }
+        Some(result)
     }
 }
