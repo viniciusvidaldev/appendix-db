@@ -5,6 +5,7 @@ mod replay;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::{Mutex, RwLock};
 
 use thiserror::Error;
 
@@ -33,9 +34,9 @@ pub(crate) struct IndexEntry {
 }
 
 pub struct Appendix {
-    writer: JournalWriter,
+    writer: Mutex<JournalWriter>,
     reader: JournalReader,
-    index: HashMap<Vec<u8>, IndexEntry>,
+    index: RwLock<HashMap<Vec<u8>, IndexEntry>>,
 }
 
 impl Appendix {
@@ -51,20 +52,22 @@ impl Appendix {
         writer.truncate(replay.last_good_end)?;
 
         Ok(Self {
-            writer,
+            writer: Mutex::new(writer),
             reader,
-            index: replay.index,
+            index: RwLock::new(replay.index),
         })
     }
 
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
-        let entry = self.index.get(key.as_bytes())?;
+        let index = self.index.read().unwrap();
+        let entry = index.get(key.as_bytes())?;
         self.reader.read_at(entry.offset, entry.value_len).ok()
     }
 
-    pub fn set(&mut self, key: &str, value: &[u8]) -> Result<(), AppendixError> {
-        let value_offset = self.writer.append(EntryType::Set, key.as_bytes(), value)?;
-        self.index.insert(
+    pub fn set(&self, key: &str, value: &[u8]) -> Result<(), AppendixError> {
+        let mut writer = self.writer.lock().unwrap();
+        let value_offset = writer.append(EntryType::Set, key.as_bytes(), value)?;
+        self.index.write().unwrap().insert(
             key.as_bytes().to_vec(),
             IndexEntry {
                 offset: value_offset,
@@ -74,13 +77,13 @@ impl Appendix {
         Ok(())
     }
 
-    pub fn delete(&mut self, key: &str) -> Result<(), AppendixError> {
-        if !self.index.contains_key(key.as_bytes()) {
+    pub fn delete(&self, key: &str) -> Result<(), AppendixError> {
+        let mut writer = self.writer.lock().unwrap();
+        if !self.index.read().unwrap().contains_key(key.as_bytes()) {
             return Ok(());
         }
-        self.writer
-            .append(EntryType::Tombstone, key.as_bytes(), &[])?;
-        self.index.remove(key.as_bytes());
+        writer.append(EntryType::Tombstone, key.as_bytes(), &[])?;
+        self.index.write().unwrap().remove(key.as_bytes());
         Ok(())
     }
 }
