@@ -65,4 +65,9 @@ impl JournalWriter {
         self.end_offset = value_offset + value.len() as u64;
         Ok(value_offset)
     }
+
+    // in-memory journal size; avoids an fs::metadata syscall per call.
+    pub(crate) fn len(&self) -> u64 {
+        self.end_offset
+    }
 }
