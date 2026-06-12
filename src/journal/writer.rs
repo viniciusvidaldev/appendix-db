@@ -4,7 +4,6 @@ use std::{
     path::Path,
 };
 
-use byteorder::{LittleEndian, WriteBytesExt};
 use crc32c::crc32c;
 
 use crate::{AppendixError, layout::EntryType};
@@ -12,22 +11,23 @@ use crate::{AppendixError, layout::EntryType};
 // [checksum 4][entry_type 1][key_len 2][value_len 4][key][value]
 pub const HEADER_SIZE: u64 = 4 + 1 + 2 + 4;
 
-fn encode(entry_type: EntryType, key: &[u8], value: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(HEADER_SIZE as usize + key.len() + value.len());
-    buf.write_u32::<LittleEndian>(0).unwrap();
-    buf.write_u8(entry_type as u8).unwrap();
-    buf.write_u16::<LittleEndian>(key.len() as u16).unwrap();
-    buf.write_u32::<LittleEndian>(value.len() as u32).unwrap();
+fn encode(buf: &mut Vec<u8>, entry_type: EntryType, key: &[u8], value: &[u8]) {
+    buf.clear();
+    buf.reserve(HEADER_SIZE as usize + key.len() + value.len());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.push(entry_type as u8);
+    buf.extend_from_slice(&(key.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
     buf.extend_from_slice(key);
     buf.extend_from_slice(value);
     let checksum = crc32c(&buf[4..]);
     buf[0..4].copy_from_slice(&checksum.to_le_bytes());
-    buf
 }
 
 pub(crate) struct JournalWriter {
     inner: File,
     end_offset: u64, // save the end_offset to spare some syscalls to get offset
+    scratch: Vec<u8>,
 }
 
 impl JournalWriter {
@@ -37,6 +37,7 @@ impl JournalWriter {
         Ok(Self {
             inner: file,
             end_offset,
+            scratch: Vec::new(),
         })
     }
 
@@ -58,9 +59,21 @@ impl JournalWriter {
         if value.len() > u32::MAX as usize {
             return Err(AppendixError::ValueTooLarge(value.len()));
         }
-        let buf = encode(entry_type, key, value);
-        self.inner.write_all(&buf)?;
-        self.inner.sync_data()?;
+        encode(&mut self.scratch, entry_type, key, value);
+
+        let write_res = self.inner.write_all(&self.scratch);
+        let result = write_res.and_then(|()| self.inner.sync_data());
+        if let Err(e) = result {
+            // on error, truncate the torn tail back to end_offset; if even that
+            // fails, refresh end_offset from the kernel so future appends don't
+            // compute against a stale value.
+            if self.inner.set_len(self.end_offset).is_err() {
+                if let Ok(m) = self.inner.metadata() {
+                    self.end_offset = m.len();
+                }
+            }
+            return Err(e.into());
+        }
         let value_offset = self.end_offset + HEADER_SIZE + key.len() as u64;
         self.end_offset = value_offset + value.len() as u64;
         Ok(value_offset)

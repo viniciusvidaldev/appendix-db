@@ -5,9 +5,9 @@ use std::{
     path::Path,
 };
 
-use byteorder::{LittleEndian, ReadBytesExt};
 use crc32c::{crc32c, crc32c_append};
 
+use super::writer::HEADER_SIZE;
 use crate::{AppendixError, layout::EntryType};
 
 #[derive(Debug)]
@@ -44,10 +44,12 @@ impl JournalReader {
 
     fn read_record(&mut self) -> Result<RecordMeta, AppendixError> {
         let reader = &mut self.inner;
-        let checksum = reader.read_u32::<LittleEndian>()?;
-        let entry_type_byte = reader.read_u8()?;
-        let key_len = reader.read_u16::<LittleEndian>()?;
-        let value_len = reader.read_u32::<LittleEndian>()?;
+        let mut header = [0u8; HEADER_SIZE as usize];
+        reader.read_exact(&mut header)?;
+        let checksum = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let entry_type_byte = header[4];
+        let key_len = u16::from_le_bytes(header[5..7].try_into().unwrap());
+        let value_len = u32::from_le_bytes(header[7..11].try_into().unwrap());
 
         let mut key = vec![0u8; key_len as usize];
         reader.read_exact(&mut key)?;
@@ -55,9 +57,7 @@ impl JournalReader {
         let mut value = vec![0u8; value_len as usize];
         reader.read_exact(&mut value)?;
 
-        let mut h = crc32c(&[entry_type_byte]);
-        h = crc32c_append(h, &key_len.to_le_bytes());
-        h = crc32c_append(h, &value_len.to_le_bytes());
+        let mut h = crc32c(&header[4..]);
         h = crc32c_append(h, &key);
         h = crc32c_append(h, &value);
         if h != checksum {

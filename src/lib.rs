@@ -6,10 +6,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Mutex, RwLock};
 
-use arc_swap::ArcSwap;
 use thiserror::Error;
 
 use crate::journal::reader::JournalReader;
@@ -39,12 +37,16 @@ pub(crate) struct IndexEntry {
     pub(crate) value_len: usize,
 }
 
+struct IndexState {
+    map: HashMap<Vec<u8>, IndexEntry>,
+    live_bytes: u64, // sum of value_len for every entry in map; drives the compact threshold
+}
+
 pub struct Appendix {
     path: PathBuf,
     writer: Mutex<JournalWriter>,
-    reader: ArcSwap<JournalReader>,
-    index: RwLock<HashMap<Vec<u8>, IndexEntry>>,
-    live_bytes: AtomicU64, // sum of value_len for every entry in index; drives the compact threshold
+    reader: RwLock<JournalReader>,
+    index: RwLock<IndexState>,
 }
 
 impl Appendix {
@@ -66,9 +68,11 @@ impl Appendix {
         Ok(Self {
             path,
             writer: Mutex::new(writer),
-            reader: ArcSwap::new(Arc::new(reader)),
-            index: RwLock::new(replay.index),
-            live_bytes: AtomicU64::new(live_bytes),
+            reader: RwLock::new(reader),
+            index: RwLock::new(IndexState {
+                map: replay.index,
+                live_bytes,
+            }),
         })
     }
 
@@ -82,9 +86,10 @@ impl Appendix {
 
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let index = self.index.read().unwrap();
-        let entry = index.get(key.as_bytes())?;
+        let entry = index.map.get(key.as_bytes())?;
         self.reader
-            .load()
+            .read()
+            .unwrap()
             .read_at(entry.offset, entry.value_len)
             .ok()
     }
@@ -96,7 +101,7 @@ impl Appendix {
         let mut writer = self.writer.lock().unwrap();
         let value_offset = writer.append(EntryType::Set, key_bytes, value)?;
         let mut index = self.index.write().unwrap();
-        let prev = index.insert(
+        let prev = index.map.insert(
             key_bytes.to_vec(),
             IndexEntry {
                 offset: value_offset,
@@ -104,9 +109,13 @@ impl Appendix {
             },
         );
         let removed = prev.map_or(0, |p| p.value_len as u64);
-        let prev_live = self.live_bytes.load(Ordering::Relaxed);
-        let live = prev_live + added - removed; // replace the old entry value_len
-        self.live_bytes.store(live, Ordering::Relaxed);
+        // replace the old entry value_len
+        index.live_bytes = index
+            .live_bytes
+            .checked_sub(removed)
+            .expect("live_bytes underflow")
+            + added;
+        let live = index.live_bytes;
         let file_size = writer.len();
 
         drop(index);
@@ -124,13 +133,15 @@ impl Appendix {
 
         let mut writer = self.writer.lock().unwrap();
         let mut index = self.index.write().unwrap();
-        let Some(prev) = index.remove(key_bytes) else {
+        let Some(prev) = index.map.remove(key_bytes) else {
             return Ok(());
         };
         writer.append(EntryType::Tombstone, key_bytes, &[])?;
-        let prev_live = self.live_bytes.load(Ordering::Relaxed);
-        let live = prev_live - prev.value_len as u64;
-        self.live_bytes.store(live, Ordering::Relaxed);
+        index.live_bytes = index
+            .live_bytes
+            .checked_sub(prev.value_len as u64)
+            .expect("live_bytes underflow");
+        let live = index.live_bytes;
         let file_size = writer.len();
 
         drop(index);
@@ -159,23 +170,24 @@ impl Appendix {
         }
 
         let mut new_writer = JournalWriter::open(&tmp_path)?;
-        let mut new_index = HashMap::with_capacity(old_index.len());
+        let mut new_map = HashMap::with_capacity(old_index.map.len());
 
-        let reader = self.reader.load();
-        for (key, entry) in old_index.iter() {
-            let value = reader.read_at(entry.offset, entry.value_len)?;
-            // index only stores EntryType::Set, so
-            // deleted entries get cut already when compacting
-            let value_offset = new_writer.append(EntryType::Set, key, &value)?;
-            new_index.insert(
-                key.to_owned(),
-                IndexEntry {
-                    offset: value_offset,
-                    value_len: entry.value_len,
-                },
-            );
+        {
+            let reader = self.reader.read().unwrap();
+            for (key, entry) in old_index.map.iter() {
+                let value = reader.read_at(entry.offset, entry.value_len)?;
+                // index only stores EntryType::Set, so
+                // deleted entries get cut already when compacting
+                let value_offset = new_writer.append(EntryType::Set, key, &value)?;
+                new_map.insert(
+                    key.to_owned(),
+                    IndexEntry {
+                        offset: value_offset,
+                        value_len: entry.value_len,
+                    },
+                );
+            }
         }
-        drop(reader);
 
         fs::rename(&tmp_path, &self.path)?;
         // fsync the parent so the rename itself is durable;
@@ -184,9 +196,9 @@ impl Appendix {
             File::open(parent)?.sync_all()?;
         }
         *old_writer = new_writer;
-        *old_index = new_index;
+        old_index.map = new_map;
         let new_reader = JournalReader::open(&self.path)?;
-        self.reader.store(Arc::new(new_reader));
+        *self.reader.write().unwrap() = new_reader;
 
         Ok(())
     }
