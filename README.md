@@ -47,7 +47,9 @@ Each record is appended as:
 ```
 
 `type` is `0x01` for a set and `0x02` for a tombstone. The CRC covers
-everything after itself. `sync_data` is called after every append.
+everything after itself. `sync_data` is called after every user-facing
+append; batch paths like compaction amortize one fsync across the whole
+rewrite.
 
 ## Design notes
 
@@ -64,10 +66,12 @@ The index lives behind an `RwLock`, and the reader handle behind an
 **Writes.** A single `Mutex<JournalWriter>` serializes appends. Lock order is
 always writer → index, which matches `compact()` so the two can't deadlock.
 
-**Compaction.** Walks the live index, copies each live value into
-`<path>.compact`, renames over the original, and fsyncs the parent directory
-so the rename is durable. Auto-triggered after a write when the file is at
-least 1 MiB and live bytes are less than 50% of file size.
+**Compaction.** Sorts the live index by source offset so reads walk the
+source file sequentially, copies each value into `<path>.compact`, fsyncs
+the new file once at the end, renames over the original, and fsyncs the
+parent directory so the rename is durable. Auto-triggered after a write
+when the file is at least 1 MiB and live bytes are less than 50% of file
+size.
 
 ## Non-goals
 
