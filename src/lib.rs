@@ -174,11 +174,15 @@ impl Appendix {
 
         {
             let reader = self.reader.read().unwrap();
-            for (key, entry) in old_index.map.iter() {
+            // sort live entries by source offset so reads walk the file
+            // sequentially instead of hopping in HashMap order.
+            let mut live: Vec<(&Vec<u8>, &IndexEntry)> = old_index.map.iter().collect();
+            live.sort_unstable_by_key(|(_, e)| e.offset);
+            for (key, entry) in live {
                 let value = reader.read_at(entry.offset, entry.value_len)?;
                 // index only stores EntryType::Set, so
                 // deleted entries get cut already when compacting
-                let value_offset = new_writer.append(EntryType::Set, key, &value)?;
+                let value_offset = new_writer.append_no_sync(EntryType::Set, key, &value)?;
                 new_map.insert(
                     key.to_owned(),
                     IndexEntry {
@@ -187,6 +191,8 @@ impl Appendix {
                     },
                 );
             }
+            // one fsync for the whole rewrite instead of one per key.
+            new_writer.sync()?;
         }
 
         fs::rename(&tmp_path, &self.path)?;

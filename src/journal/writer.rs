@@ -53,6 +53,31 @@ impl JournalWriter {
         key: &[u8],
         value: &[u8],
     ) -> Result<u64, AppendixError> {
+        let saved_end = self.end_offset;
+        let value_offset = self.append_no_sync(entry_type, key, value)?;
+        if let Err(e) = self.inner.sync_data() {
+            // sync failed after write succeeded; roll the tail back to the
+            // pre-append end so the record we can't prove durable isn't visible.
+            self.end_offset = saved_end;
+            if self.inner.set_len(saved_end).is_err() {
+                if let Ok(m) = self.inner.metadata() {
+                    self.end_offset = m.len();
+                }
+            }
+            return Err(e.into());
+        }
+        Ok(value_offset)
+    }
+
+    // write-only append. caller must call sync() before treating these records
+    // as durable. batch paths (compaction) use this to amortize one fsync
+    // across many writes.
+    pub(crate) fn append_no_sync(
+        &mut self,
+        entry_type: EntryType,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<u64, AppendixError> {
         if key.len() > u16::MAX as usize {
             return Err(AppendixError::KeyTooLarge(key.len()));
         }
@@ -61,9 +86,7 @@ impl JournalWriter {
         }
         encode(&mut self.scratch, entry_type, key, value);
 
-        let write_res = self.inner.write_all(&self.scratch);
-        let result = write_res.and_then(|()| self.inner.sync_data());
-        if let Err(e) = result {
+        if let Err(e) = self.inner.write_all(&self.scratch) {
             // on error, truncate the torn tail back to end_offset; if even that
             // fails, refresh end_offset from the kernel so future appends don't
             // compute against a stale value.
@@ -77,6 +100,11 @@ impl JournalWriter {
         let value_offset = self.end_offset + HEADER_SIZE + key.len() as u64;
         self.end_offset = value_offset + value.len() as u64;
         Ok(value_offset)
+    }
+
+    pub(crate) fn sync(&self) -> Result<(), AppendixError> {
+        self.inner.sync_data()?;
+        Ok(())
     }
 
     // in-memory journal size; avoids an fs::metadata syscall per call.
