@@ -58,10 +58,11 @@ in-memory index; the first record that fails CRC, runs past EOF, or has an
 unknown type marks the end of the good prefix. The writer is truncated to
 that offset, so a torn tail from a previous crash is discarded.
 
-**Reads.** `JournalReader` uses positional reads (`pread` on Unix), so
-multiple threads can read concurrently without a lock on the file handle.
-The index lives behind an `RwLock`, and the reader handle behind an
-`ArcSwap` so compaction can swap it without blocking readers.
+**Reads.** `JournalReader` uses positional reads (`pread` on Unix via
+`read_exact_at`), so concurrent readers don't share a seek cursor. The
+index and the reader handle each live behind an `RwLock`, so `get` calls
+proceed in parallel under the read guard; compaction takes the write side
+briefly to swap the reader over to the freshly-rewritten file.
 
 **Writes.** A single `Mutex<JournalWriter>` serializes appends. Lock order is
 always writer → index, which matches `compact()` so the two can't deadlock.
